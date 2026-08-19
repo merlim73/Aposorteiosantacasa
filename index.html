@@ -371,7 +371,7 @@ select{flex:1; appearance:none;}
         <div>
           <div style="font-weight:700; font-size:13px;">🔄 Resultados Oficiais Santa Casa</div>
           <div id="syncStatus" style="font-size:11px; color:var(--muted); margin-top:2px;">Ainda não sincronizado</div>
-          <div style="font-size:10px; color:var(--muted); margin-top:4px; opacity:0.8;">Datas calculadas com exatidão a partir do nº de concurso · o feed oficial só disponibiliza o sorteio mais recente de cada jogo</div>
+          <div style="font-size:10px; color:var(--muted); margin-top:4px; opacity:0.8;">Datas calculadas com exatidão a partir do nº de concurso · mantém sempre os últimos 13 sorteios de cada jogo · o feed oficial só disponibiliza o sorteio mais recente de cada jogo</div>
         </div>
         <button class="btn" id="syncNowBtn" style="flex:0 0 auto;">Atualizar</button>
       </div>
@@ -518,7 +518,7 @@ select{flex:1; appearance:none;}
       <div style="height:8px;"></div>
       <button class="btn btn-block" id="importBtn">⬆ Importar JSON</button>
       <input type="file" id="importFile" accept="application/json" style="display:none;">
-      <p style="margin-top:10px;">Os sorteios que adicionares ficam guardados neste telemóvel/browser (armazenamento local), mesmo offline.</p>
+      <p style="margin-top:10px;">Os sorteios que adicionares ficam guardados neste telemóvel/browser (armazenamento local), mesmo offline. A app mantém sempre os últimos 13 sorteios de cada jogo.</p>
     </div>
   </section>
 
@@ -604,6 +604,7 @@ const WEEKDAYS_PT = ['Domingo','Segunda-feira','Terça-feira','Quarta-feira','Qu
 
 /* ===================== ESTADO / PERSISTÊNCIA ===================== */
 const STORAGE_KEY = 'jsc_user_draws_v1';
+const MAX_DRAWS_PER_GAME = 13; // mantém sempre, no máximo, os 13 sorteios mais recentes de cada jogo
 
 function loadUserDraws(){
   try{
@@ -614,15 +615,45 @@ function loadUserDraws(){
 function saveUserDraws(list){
   localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
 }
-function getAllDraws(){
+
+// Junta seed + dados do utilizador (utilizador substitui seed quando o id coincide), sem aplicar limite ainda
+function mergeRawDraws(){
   const user = loadUserDraws();
   const merged = [...SEED_DRAWS];
   user.forEach(u => {
     const idx = merged.findIndex(d => d.id === u.id);
     if(idx >= 0) merged[idx] = u; else merged.push(u);
   });
-  merged.sort((a,b) => b.date.localeCompare(a.date));
   return merged;
+}
+
+// Agrupa por jogo, ordena por data descendente e mantém só os MAX_DRAWS_PER_GAME mais recentes de cada jogo
+function capPerGame(list, capN){
+  capN = capN || MAX_DRAWS_PER_GAME;
+  const byGame = {};
+  list.forEach(d => { (byGame[d.game] = byGame[d.game] || []).push(d); });
+  let result = [];
+  Object.keys(byGame).forEach(g => {
+    const sorted = byGame[g].slice().sort((a,b) => b.date.localeCompare(a.date) || String(b.id).localeCompare(String(a.id)));
+    result = result.concat(sorted.slice(0, capN));
+  });
+  result.sort((a,b) => b.date.localeCompare(a.date));
+  return result;
+}
+
+function getAllDraws(){
+  return capPerGame(mergeRawDraws(), MAX_DRAWS_PER_GAME);
+}
+
+// Remove do armazenamento local quaisquer sorteios do utilizador que já não entram nos últimos 13 de cada jogo
+function trimUserDraws(){
+  const user = loadUserDraws();
+  if(user.length === 0) return;
+  const keepIds = new Set(getAllDraws().map(d => d.id));
+  const trimmed = user.filter(d => keepIds.has(d.id));
+  if(trimmed.length !== user.length){
+    saveUserDraws(trimmed);
+  }
 }
 
 let state = {
@@ -939,6 +970,7 @@ document.getElementById('saveDrawBtn').addEventListener('click', ()=>{
   const user = loadUserDraws();
   user.push(draw);
   saveUserDraws(user);
+  trimUserDraws();
 
   addOverlay.classList.remove('open');
   ['formConcurso','formNums','formExtra','formCode','formJackpot'].forEach(id=>document.getElementById(id).value='');
@@ -1064,6 +1096,7 @@ document.getElementById('importFile').addEventListener('change', (e)=>{
         if(idx>=0) user[idx]=d; else user.push(d);
       });
       saveUserDraws(user);
+      trimUserDraws();
       toast('Importado ✓');
       refreshSorteiosPanel();
     }catch(err){ toast('Ficheiro inválido'); }
@@ -1365,8 +1398,46 @@ function repairStoredDates(){
 
 /* ===================== SINCRONIZAÇÃO COM RESULTADOS OFICIAIS (RSS Santa Casa) ===================== */
 const RSS_URL = 'https://www.jogossantacasa.pt/web/SCRss/rssFeedCartRes';
-const RSS_PROXY = 'https://api.allorigins.win/raw?url=';
 const LAST_SYNC_KEY = 'jsc_last_sync_v1';
+
+// Vários "caminhos" possíveis para obter o feed, todos tentados em paralelo — usa-se o primeiro que responder.
+// Isto torna a sincronização mais rápida (não se espera sequencialmente por cada um) e mais fiável
+// (se um proxy estiver em baixo ou limitado, outro normalmente responde).
+const RSS_FETCH_ATTEMPTS = [
+  () => RSS_URL, // acesso direto — só funciona se o servidor permitir CORS; tentado por via das dúvidas
+  () => 'https://api.allorigins.win/raw?url=' + encodeURIComponent(RSS_URL),
+  () => 'https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(RSS_URL),
+  () => 'https://corsproxy.io/?url=' + encodeURIComponent(RSS_URL),
+];
+
+async function fetchRssText(url, timeoutMs){
+  const r = await fetch(url, {signal: AbortSignal.timeout(timeoutMs), cache:'no-store'});
+  if(!r.ok) throw new Error('HTTP '+r.status);
+  const buf = await r.arrayBuffer();
+  // O feed oficial vem em ISO-8859-1 (Latin-1); decodificar assim evita caracteres trocados nos acentos.
+  try{
+    return new TextDecoder('iso-8859-1').decode(buf);
+  }catch(e){
+    return new TextDecoder('utf-8').decode(buf);
+  }
+}
+
+// Dispara todas as tentativas em paralelo e resolve com a primeira que tiver sucesso.
+function raceRssAttempts(timeoutMs){
+  const urls = RSS_FETCH_ATTEMPTS.map(build => build());
+  return new Promise((resolve, reject)=>{
+    let pending = urls.length;
+    let settled = false;
+    urls.forEach(u=>{
+      fetchRssText(u, timeoutMs).then(text=>{
+        if(!settled){ settled = true; resolve(text); }
+      }).catch(()=>{
+        pending--;
+        if(pending===0 && !settled) reject(new Error('Todas as tentativas de acesso ao feed falharam'));
+      });
+    });
+  });
+}
 
 function stripTags(s){ return s.replace(/<[^>]*>/g, ''); }
 
@@ -1382,6 +1453,16 @@ function parseRssDescription(desc){
   return {concurso, numbers, extra};
 }
 
+// Identifica o jogo pelo link do item (ex: .../euroMilhoes, .../EuroDreams, .../totolotoNew) — muito mais
+// fiável do que pelo título, que pode vir com acentos corrompidos consoante o proxy usado.
+function guessGameFromLink(link){
+  const l = (link||'').toLowerCase();
+  if(l.includes('eurodreams')) return 'eurodreams';
+  if(l.includes('euromilhoes')) return 'euromilhoes';
+  if(l.includes('totolotonew') || l.includes('totoloto')) return 'totoloto';
+  return null;
+}
+// Reserva (fallback) caso o link não seja reconhecido, tentando pelo título mesmo que venha com acentos trocados.
 function guessGameFromTitle(title){
   const t = title.toLowerCase();
   if(t.includes('eurodreams')) return 'eurodreams';
@@ -1392,7 +1473,6 @@ function guessGameFromTitle(title){
 
 // Calcula a data mais provável do sorteio: o dia de calendário (nos dias de jogo do jogo) mais recente que não é futuro
 function nearestPastDrawDate(game){
-  const meta = GAME_META[game];
   const dayMap = {euromilhoes:[2,5], eurodreams:[1,4], totoloto:[3,6]}; // 0=Dom
   const days = dayMap[game];
   const today = new Date();
@@ -1409,20 +1489,9 @@ async function fetchOfficialResults(){
   if(statusEl) statusEl.textContent = 'A sincronizar…';
 
   let xmlText = null;
-  // tenta acesso direto primeiro, depois via proxy CORS público (allorigins.win)
   try{
-    const r = await fetch(RSS_URL, {signal: AbortSignal.timeout(7000)});
-    if(r.ok) xmlText = await r.text();
-  }catch(e){ /* ignora, tenta proxy */ }
-
-  if(!xmlText){
-    try{
-      const r = await fetch(RSS_PROXY + encodeURIComponent(RSS_URL), {signal: AbortSignal.timeout(9000)});
-      if(r.ok) xmlText = await r.text();
-    }catch(e){ /* falhou */ }
-  }
-
-  if(!xmlText){
+    xmlText = await raceRssAttempts(6000);
+  }catch(e){
     if(statusEl) statusEl.textContent = '⚠️ Sem ligação ao feed oficial — tenta mais tarde ou insere manualmente.';
     return {updated:0, error:true};
   }
@@ -1431,7 +1500,9 @@ async function fetchOfficialResults(){
   try{
     const parser = new DOMParser();
     const doc = parser.parseFromString(xmlText, 'text/xml');
+    if(doc.querySelector('parsererror')) throw new Error('erro de parsing XML');
     items = Array.from(doc.querySelectorAll('item'));
+    if(items.length === 0) throw new Error('feed sem itens');
   }catch(e){
     if(statusEl) statusEl.textContent = '⚠️ Não foi possível interpretar o feed.';
     return {updated:0, error:true};
@@ -1442,8 +1513,9 @@ async function fetchOfficialResults(){
   const novos = [];
 
   items.forEach(item=>{
-    const title = item.querySelector('title')?.textContent || '';
-    const game = guessGameFromTitle(title);
+    const linkText = item.querySelector('link')?.textContent || '';
+    const titleText = item.querySelector('title')?.textContent || '';
+    const game = guessGameFromLink(linkText) || guessGameFromTitle(titleText);
     if(!game) return;
     const desc = item.querySelector('description')?.textContent || '';
     const parsed = parseRssDescription(desc);
@@ -1468,6 +1540,7 @@ async function fetchOfficialResults(){
 
   if(updated > 0){
     saveUserDraws(user);
+    trimUserDraws();
     refreshSorteiosPanel();
   }
   const now = new Date();
@@ -1494,12 +1567,13 @@ function showLastSyncTime(){
 
 /* ===================== INIT ===================== */
 repairStoredDates();
+trimUserDraws();
 updateOnlineStatus();
 refreshSorteiosPanel();
 populateCheckDrawSelect();
 renderProbTable();
 showLastSyncTime();
-if(navigator.onLine){ fetchOfficialResults(); } // tenta sincronizar automaticamente ao abrir
+if(navigator.onLine){ fetchOfficialResults(); } // tenta sincronizar automaticamente ao abrir a app
 
 </script>
 </body>
